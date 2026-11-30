@@ -101,6 +101,13 @@ preferences in `~/.claude/CLAUDE.md` or in your repos.
 
 ## Using the sidekick
 
+> **For now the sidekick shows only the Plain tab.** The Inbox, TODO, PRs and
+> Workers tabs are hidden, not removed. Their code still runs, and the CLI
+> (`ask`, `tell`, `todo`, `pr`, `worker`, `wait`) still works for agents. With
+> one tab there's no tab switching. To bring the others back, list them again
+> in `visibleTabs` in `cmd/rex-sidekick/ui.go`. The rest of this section
+> describes the sidekick with every tab shown.
+
 ```sh
 rex-sidekick pr add <PR>   # watch a PR, opening the Sidekick pane if needed
 rex-sidekick pr ls
@@ -305,6 +312,56 @@ progress through their TODO steps, and when their pane last changed. Press
 `enter` or `f` to bring a worker's pane to the front, and `x` to take it off
 the tab. A worker drops off on its own when its tab closes.
 `rex-sidekick worker ls` prints the same for the dispatcher.
+
+The **Plain** tab lists the support threads in [Plain](https://plain.com) that
+are in Todo with nobody assigned, newest first. For each one it shows the ref,
+priority, age, subject, customer, and how the customer opened the thread. It
+checks every 2 minutes, and `r` checks now. Press `enter` to read a thread's
+whole timeline, oldest message first: emails, chats, Slack messages and
+internal notes. `j`/`k` scroll and `esc` goes back. Press `o` to open the
+thread in Plain.
+
+Press `s` to hand the thread to
+[support-investigations](https://github.com/clerk/support-investigations). This opens a
+new Rex tab in that folder, named `plain-T-123` after the thread, and starts
+Claude there with the thread's ID. That folder's `AGENTS.md` takes it from
+there: it pulls the thread through Atlas, then analyzes and troubleshoots it.
+Claude sends its findings back to the sidekick's inbox (hidden for now; `rex-sidekick` keeps them). The session shows on
+the **Workers** tab (hidden for now), and the thread is marked as investigating. Pressing `s`
+again brings that session's tab to the front instead of starting another.
+
+The tab reads Plain through the [Plain MCP server](https://www.plain.com/docs/integrations/mcp-server)
+(`https://mcp.plain.com/mcp`), the same server Claude Code's `plain` MCP uses.
+It calls the MCP's own tools: `getMyWorkspace`, `getThreads` and
+`getThreadDetails`. The sidekick signs in on its own, as its own OAuth client,
+and doesn't borrow Claude Code's token. That token lasts about an hour and
+only Claude Code renews it. Refreshing it from here could also log Claude
+Code's `plain` MCP out.
+
+Sign in once. Press `L` on the Plain tab, or run:
+
+```sh
+rex-sidekick plain login    # opens the browser; pick the workspace to show
+rex-sidekick plain status   # prints the workspace the tab shows
+rex-sidekick plain logout
+```
+
+On Plain's consent screen, pick the workspace the tab should show. The tab's
+box is titled with that workspace's name, and `L` signs in again to switch.
+The tokens are kept in the macOS Keychain, in an item named
+`rex-sidekick plain-mcp`, and refreshed as they expire. They're never written
+to a file or printed. The threads stay in memory and are never written to
+disk.
+
+Rex starts the sidekick's pane without your shell, so it doesn't see what
+your shell profile exports. Optional settings can go in
+`~/.config/rex-sidekick/plain.env`, as `NAME=value` lines. The file is read,
+never run, and the same names in the sidekick's environment override it:
+
+```sh
+# REX_SIDEKICK_INVESTIGATIONS_DIR=~/clerk/support-investigations
+# REX_SIDEKICK_PLAIN_MCP_URL=https://mcp.plain.com/mcp
+```
 
 Each PR is checked every 30 seconds while it's active. Once it has been quiet
 for 10 minutes the checks slow down, reaching every 5 minutes after 2 hours,

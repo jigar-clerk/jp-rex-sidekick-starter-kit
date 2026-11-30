@@ -89,6 +89,11 @@ Usage:
                               them, and exit. While an agent keeps a wait running,
                               notices go here instead of being typed into the pane
 
+  rex-sidekick plain login    sign in to the Plain MCP in the browser, for the
+                              Plain tab, and pick the workspace it shows
+  rex-sidekick plain logout   forget that sign-in
+  rex-sidekick plain status   print the workspace the Plain tab shows
+
 Common flags:
   --session ID          Rex session the sidekick belongs to (default $REX_SESSION)
 
@@ -218,6 +223,8 @@ func main() {
 		err = cmdWorker(args)
 	case "wait":
 		err = cmdWait(args)
+	case "plain":
+		err = cmdPlain(args)
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 	default:

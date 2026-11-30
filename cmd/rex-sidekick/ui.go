@@ -32,10 +32,29 @@ const (
 	tabTodo
 	tabPRs
 	tabWorkers
+	tabPlain
 	numTabs
 )
 
-var tabNames = [numTabs]string{"Inbox", "TODO", "PRs", "Workers"}
+var tabNames = [numTabs]string{"Inbox", "TODO", "PRs", "Workers", "Plain"}
+
+// visibleTabs are the tabs the sidekick shows, in order. For now that's only
+// Plain. The other tabs are hidden, not gone: their code still runs and the
+// CLI (inbox, todo, pr, worker) still works, so agents can keep using it. To
+// bring them back, list them here again:
+//
+//	var visibleTabs = []int{tabInbox, tabTodo, tabPRs, tabWorkers, tabPlain}
+var visibleTabs = []int{tabPlain}
+
+func tabVisible(t int) bool { return slices.Contains(visibleTabs, t) }
+
+// orVisible returns t when it's shown, or else the first tab that is.
+func orVisible(t int) int {
+	if tabVisible(t) {
+		return t
+	}
+	return visibleTabs[0]
+}
 
 type tickMsg time.Time
 
@@ -154,6 +173,9 @@ type model struct {
 	// fit. View sets maxScroll, and resets scroll when the selection changes.
 	scroll, maxScroll int
 	scrolledItem      [2]int // the tab and cursor that scroll belongs to
+
+	// Unassigned support threads in Plain.
+	plain plainState
 }
 
 func newModel(st *Store, interval time.Duration) *model {
@@ -171,7 +193,7 @@ func newModel(st *Store, interval time.Duration) *model {
 		statuses: statuses,
 		inflight: map[string]bool{},
 		nextAt:   map[string]time.Time{},
-		tab:      tabPRs,
+		tab:      orVisible(tabPRs),
 		myList:   myListName(),
 	}
 }
@@ -184,14 +206,14 @@ func (m *model) Init() tea.Cmd {
 	m.reload()
 	m.reloadTodos()
 	m.reloadWorkers()
-	if m.reloadQuestions(); len(m.questions) > 0 {
+	if m.reloadQuestions(); len(m.questions) > 0 && tabVisible(tabInbox) {
 		m.tab = tabInbox
 	}
 	login := func() tea.Msg {
 		l, err := Login()
 		return loginMsg{l, err}
 	}
-	return tea.Batch(tick(), m.poll(false), login)
+	return tea.Batch(tick(), m.poll(false), login, m.pollPlain(false))
 }
 
 func (m *model) reload() {
@@ -296,6 +318,8 @@ func (m *model) tabLen(t int) int {
 		return len(m.todoItems)
 	case tabWorkers:
 		return len(m.workers)
+	case tabPlain:
+		return len(m.plain.threads)
 	}
 	return len(m.prItems())
 }
@@ -315,6 +339,8 @@ func (m *model) openCount(t int) int {
 			}
 		}
 		return n
+	case tabPlain:
+		return m.plain.total
 	}
 	n := 0
 	for _, p := range m.prItems() {
@@ -423,10 +449,13 @@ func (m *model) cursor() int {
 // keys do too, unless you're typing in the box (an answer's Other row, or a
 // reply to a message) or the numbers pick one of a question's options.
 func (m *model) switchesTabs(k string) bool {
+	if len(visibleTabs) < 2 {
+		return false
+	}
 	switch k {
 	case "tab", "shift+tab":
 		return true
-	case "h", "l", "left", "right", "1", "2", "3", "4":
+	case "h", "l", "left", "right", "1", "2", "3", "4", "5":
 	default:
 		return false
 	}
@@ -477,7 +506,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.st.WorkersModTime().Equal(m.workerMod) {
 			m.reloadWorkers()
 		}
-		cmds = append(cmds, m.poll(false), m.deliverAnswers(), m.fetchReviews(false), m.pollWorkers())
+		cmds = append(cmds, m.poll(false), m.deliverAnswers(), m.fetchReviews(false), m.pollWorkers(), m.pollPlain(false))
 		if time.Since(m.flushedAt) > 30*time.Second {
 			m.flushedAt = time.Now()
 			cmds = append(cmds, m.flushInboxes())
@@ -566,6 +595,18 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case workersMsg:
 		return m, m.gotWorkers(msg)
 
+	case plainThreadsMsg:
+		m.gotPlainThreads(msg)
+
+	case plainTimelineMsg:
+		m.gotPlainTimeline(msg)
+
+	case plainSentMsg:
+		m.gotPlainSent(msg)
+
+	case plainLoginMsg:
+		return m, m.gotPlainLogin(msg)
+
 	case cmdErrMsg:
 		if msg.err != nil {
 			m.setError(msg.what + ": " + msg.err.Error())
@@ -593,6 +634,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.modelPicker != nil && m.tab == tabPRs && !switching {
 			return m, m.updateModelPicker(msg)
+		}
+		if m.plain.detail != nil && m.tab == tabPlain && !switching {
+			return m, m.updatePlainDetail(msg)
 		}
 		if m.mergeConfirm != nil {
 			// Any key but y cancels, tab included, so a merge never waits
@@ -703,6 +747,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		if m.tab == tabPlain {
+			m.cursor()
+			if cmd, handled := m.updatePlainList(msg); handled {
+				return m, cmd
+			}
+		}
 		if m.tab == tabInbox {
 			switch msg.String() {
 			case "enter", "o", " ":
@@ -735,11 +785,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if k := msg.String(); k == "shift+tab" || k == "h" || k == "left" {
 				step = -1
 			}
-			m.tab = (m.tab + step + numTabs) % numTabs
-		case "1", "2", "3", "4":
-			m.tab = int(msg.String()[0] - '1')
+			n := len(visibleTabs)
+			m.tab = visibleTabs[(max(0, slices.Index(visibleTabs, m.tab))+step+n)%n]
+		case "1", "2", "3", "4", "5":
+			if i := int(msg.String()[0] - '1'); i < len(visibleTabs) {
+				m.tab = visibleTabs[i]
+			}
 		case "r":
-			return m, tea.Batch(m.poll(true), m.fetchReviews(true))
+			if !tabVisible(tabPRs) {
+				return m, m.pollPlain(true)
+			}
+			return m, tea.Batch(m.poll(true), m.fetchReviews(true), m.pollPlain(true))
 		case "enter":
 			if e, ok := m.selected(); ok {
 				_ = exec.Command("open", e.URL).Start()
@@ -852,16 +908,24 @@ func (m *model) View() string {
 		w = sidebarCols
 	}
 
+	// The top right tells when PRs are next checked, while the PRs tab shows.
 	right := ""
-	if time.Now().Before(m.pausedUntil) {
+	switch {
+	case !tabVisible(tabPRs):
+		if m.plain.busy {
+			right = "refreshing…"
+		}
+	case time.Now().Before(m.pausedUntil):
 		right = "paused"
-	} else if len(m.inflight) > 0 {
+	case len(m.inflight) > 0:
 		right = "refreshing…"
-	} else if next, ok := m.nextCheck(); ok {
-		right = "next " + shortDuration(time.Until(next))
+	default:
+		if next, ok := m.nextCheck(); ok {
+			right = "next " + shortDuration(time.Until(next))
+		}
 	}
 	var tabs []string
-	for t := range numTabs {
+	for _, t := range visibleTabs {
 		label := fmt.Sprintf("%s (%d)", tabNames[t], m.openCount(t))
 		switch {
 		case t == m.tab:
@@ -904,6 +968,8 @@ func (m *model) View() string {
 		hints = []string{"enter answer", "x dismiss"}
 	case m.tab == tabWorkers:
 		hints = []string{"f focus its tab", "x remove"}
+	case m.tab == tabPlain:
+		hints = m.plainHints()
 	case m.reviewInput != nil && m.tab == tabPRs && m.reviewInput.archiving:
 		hints = []string{"enter unassign", "esc cancel"}
 	case m.reviewInput != nil && m.tab == tabPRs:
@@ -995,18 +1061,25 @@ func (m *model) View() string {
 		blocks = m.inboxBlocks(cur, w)
 	case m.tab == tabWorkers:
 		blocks = m.workerBlocks(cur, w)
+	case m.tab == tabPlain && m.plain.detail != nil:
+		body.WriteString(m.renderPlainDetail(avail, w))
+	case m.tab == tabPlain:
+		blocks = m.plainBlocks(cur, w)
 	default:
 		blocks = m.prBlocks(cur, w)
 	}
-	if (m.ans == nil || m.tab != tabInbox) && (m.todoDetail == nil || m.tab != tabTodo) && len(blocks) == 0 {
+	if (m.ans == nil || m.tab != tabInbox) && (m.todoDetail == nil || m.tab != tabTodo) &&
+		(m.plain.detail == nil || m.tab != tabPlain) && len(blocks) == 0 {
 		empty := "Nothing watched yet. Add one with `rex-sidekick pr add <PR>`."
 		switch {
 		case m.tab == tabInbox:
 			empty = "Nothing from agents."
 		case m.tab == tabWorkers:
 			empty = "No workers. A dispatcher lists the agents it starts with `rex-sidekick worker add`."
-		case len(m.entries) > 0:
-			empty = fmt.Sprintf("Nothing here. Switch tabs with h/l or 1-%d.", numTabs)
+		case m.tab == tabPlain:
+			empty = m.plainEmpty()
+		case len(m.entries) > 0 && len(visibleTabs) > 1:
+			empty = fmt.Sprintf("Nothing here. Switch tabs with h/l or 1-%d.", len(visibleTabs))
 		}
 		for _, l := range wrapWords(empty, w-2) {
 			body.WriteString(sDim.Render(" "+l) + "\n")
