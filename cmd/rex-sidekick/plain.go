@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,9 +14,10 @@ import (
 	"time"
 )
 
-// The Plain tab lists the support threads in Plain that are waiting in Todo
-// with nobody assigned, reads their timelines, and hands one to a Claude
-// session in the support-investigations folder.
+// The Plain tabs list support threads in Plain that are waiting in Todo, read
+// their timelines, and hand one to a Claude session in the
+// support-investigations folder. The Plain tab lists the threads with nobody
+// assigned, and the My Plain tab the ones assigned to you.
 //
 // It reads them through the Plain MCP server, signed in as you, in the
 // workspace you picked when signing in (see plain_mcp.go). The tokens stay in
@@ -27,7 +29,7 @@ import (
 // wins over the file.
 
 const (
-	// plainPollEvery is how often the Plain tab looks for unassigned threads.
+	// plainPollEvery is how often each Plain tab looks for its threads.
 	plainPollEvery = 2 * time.Minute
 	// plainMaxThreads caps how many threads the tab lists.
 	plainMaxThreads = 200
@@ -44,7 +46,45 @@ type plainWorkspace struct {
 	Name string `json:"name"`
 }
 
-// plainThread is one unassigned thread, as the list shows it.
+// plainList is which threads a Plain tab lists.
+type plainList int
+
+const (
+	plainUnassigned plainList = iota // in Todo, nobody assigned
+	plainMine                        // in Todo, assigned to you
+	numPlainLists
+)
+
+// plainLists maps each list to its tab.
+var plainLists = [numPlainLists]int{plainUnassigned: tabPlain, plainMine: tabPlainMine}
+
+// plainListOf returns the list tab shows, if it's a Plain tab.
+func plainListOf(tab int) (plainList, bool) {
+	for l, t := range plainLists {
+		if t == tab {
+			return plainList(l), true
+		}
+	}
+	return 0, false
+}
+
+// what describes the list's threads: "unassigned", "assigned to you".
+func (l plainList) what() string {
+	if l == plainMine {
+		return "assigned to you"
+	}
+	return "unassigned"
+}
+
+// title heads the list's box.
+func (l plainList) title() string {
+	if l == plainMine {
+		return "Assigned to you in Todo"
+	}
+	return "Unassigned in Todo"
+}
+
+// plainThread is one thread, as the list shows it.
 type plainThread struct {
 	ID, Ref, Title string
 	Preview        string // the start of the customer's first message
@@ -125,6 +165,28 @@ func fetchPlainWorkspace() (plainWorkspace, error) {
 	return *r.MyWorkspace, nil
 }
 
+// plainUser is the Plain user the sidekick is signed in as.
+type plainUser struct {
+	ID       string `json:"id"`
+	FullName string `json:"fullName"`
+}
+
+// fetchPlainUser returns the user the sign-in is for.
+func fetchPlainUser() (plainUser, error) {
+	var r struct {
+		MyUser *plainUser `json:"myUser"`
+	}
+	if err := callPlainTool("getMyUser", map[string]any{}, &r); err != nil {
+		return plainUser{}, err
+	}
+	// Without an ID the filter would be empty, and getThreads would list
+	// everyone's threads.
+	if r.MyUser == nil || r.MyUser.ID == "" {
+		return plainUser{}, errors.New("plain: no signed-in user")
+	}
+	return *r.MyUser, nil
+}
+
 // plainThreadNode is a thread as the MCP's getThreads returns it.
 type plainThreadNode struct {
 	ID          string  `json:"id"`
@@ -191,12 +253,20 @@ type plainPageInfo struct {
 	EndCursor   string `json:"endCursor"`
 }
 
-// fetchPlainThreads returns the threads in Todo that nobody is assigned,
-// newest first, with the workspace they're in and how many there are in all.
-// A variable so tests never reach Plain.
-var fetchPlainThreads = func() (ws plainWorkspace, threads []plainThread, total int, err error) {
+// fetchPlainThreads returns the list's threads in Todo, newest first, with
+// the workspace they're in and how many there are in all. A variable so tests
+// never reach Plain.
+var fetchPlainThreads = func(list plainList) (ws plainWorkspace, threads []plainThread, total int, err error) {
 	if ws, err = fetchPlainWorkspace(); err != nil {
 		return ws, nil, 0, err
+	}
+	filter := map[string]any{"isAssigned": false}
+	if list == plainMine {
+		me, err := fetchPlainUser()
+		if err != nil {
+			return ws, nil, 0, err
+		}
+		filter = map[string]any{"assignedToUser": []string{me.ID}}
 	}
 	var cursor any
 	for len(threads) < plainMaxThreads {
@@ -209,7 +279,8 @@ var fetchPlainThreads = func() (ws plainWorkspace, threads []plainThread, total 
 				} `json:"edges"`
 			} `json:"threads"`
 		}
-		args := map[string]any{"statuses": []string{"TODO"}, "isAssigned": false, "first": plainPageSize, "cursor": cursor}
+		args := map[string]any{"statuses": []string{"TODO"}, "first": plainPageSize, "cursor": cursor}
+		maps.Copy(args, filter)
 		if err := callPlainTool("getThreads", args, &r); err != nil {
 			return ws, nil, 0, err
 		}

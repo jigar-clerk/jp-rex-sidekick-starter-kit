@@ -25,7 +25,7 @@ func TestMain(m *testing.M) {
 	os.Setenv("XDG_CONFIG_HOME", dir)
 	plainAuthStore = &memAuthStore{}
 	openBrowser = func(string) {}
-	visibleTabs = []int{tabInbox, tabTodo, tabPRs, tabWorkers, tabPlain}
+	visibleTabs = []int{tabInbox, tabTodo, tabPRs, tabWorkers, tabPlain, tabPlainMine}
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)

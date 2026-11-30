@@ -15,10 +15,11 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// plainState is everything the Plain tab knows. Nothing of it is saved.
+// plainState is everything a Plain tab knows about its list. Nothing of it is
+// saved. Signing in and the threads being sent are shared by the tabs, on the
+// model.
 type plainState struct {
 	signedOut bool // the last fetch found no working Plain sign-in
-	signingIn bool // the browser is open to sign in
 	busy      bool // a fetch of the list is running
 	at        time.Time
 	loaded    bool
@@ -30,8 +31,6 @@ type plainState struct {
 	timelines map[string]*plainTimeline
 	// The thread whose timeline fills the tab, if any.
 	detail *plainDetail
-	// Threads being handed to a new session, by worker name.
-	sending map[string]bool
 }
 
 type plainTimeline struct {
@@ -48,6 +47,7 @@ type plainDetail struct {
 }
 
 type plainThreadsMsg struct {
+	list      plainList
 	workspace plainWorkspace
 	threads   []plainThread
 	total     int
@@ -55,6 +55,7 @@ type plainThreadsMsg struct {
 }
 
 type plainTimelineMsg struct {
+	list plainList
 	id   string
 	msgs []plainMessage
 	err  error
@@ -67,24 +68,40 @@ type plainSentMsg struct {
 	err       error
 }
 
-// pollPlain fetches the unassigned threads when it's time, or right away when
-// force is set. Signed out it stays quiet, and the tab says how to sign in.
+// pollPlain fetches each Plain tab's threads when it's time, or right away
+// when force is set.
 func (m *model) pollPlain(force bool) tea.Cmd {
-	p := &m.plain
+	var cmds []tea.Cmd
+	for l := range numPlainLists {
+		cmds = append(cmds, m.pollPlainList(l, force))
+	}
+	return tea.Batch(cmds...)
+}
+
+// pollPlainList fetches one list. Signed out it stays quiet, and the tab says
+// how to sign in.
+func (m *model) pollPlainList(l plainList, force bool) tea.Cmd {
+	p := &m.plains[l]
 	// A failed fetch waits as long as a good one, so a network outage
 	// doesn't send a request every tick.
-	if p.busy || p.signingIn || (!force && (p.signedOut || (!p.at.IsZero() && time.Since(p.at) < plainPollEvery))) {
+	if p.busy || m.plainSigningIn || (!force && (p.signedOut || (!p.at.IsZero() && time.Since(p.at) < plainPollEvery))) {
 		return nil
 	}
 	p.busy = true
 	return func() tea.Msg {
-		ws, threads, total, err := fetchPlainThreads()
-		return plainThreadsMsg{workspace: ws, threads: threads, total: total, err: err}
+		ws, threads, total, err := fetchPlainThreads(l)
+		return plainThreadsMsg{list: l, workspace: ws, threads: threads, total: total, err: err}
 	}
 }
 
+// plainBusy reports whether any Plain tab is fetching.
+func (m *model) plainBusy() bool {
+	return slices.ContainsFunc(m.plains[:], func(p plainState) bool { return p.busy })
+}
+
 func (m *model) gotPlainThreads(msg plainThreadsMsg) {
-	p := &m.plain
+	l := msg.list
+	p := &m.plains[l]
 	p.busy, p.at = false, time.Now()
 	p.signedOut = errors.Is(msg.err, errPlainSignedOut)
 	if p.signedOut {
@@ -96,7 +113,7 @@ func (m *model) gotPlainThreads(msg plainThreadsMsg) {
 		return
 	}
 	p.err, p.loaded = "", true
-	m.keepPlainSelection(func() {
+	m.keepPlainSelection(l, func() {
 		p.threads, p.total = msg.threads, msg.total
 		if msg.workspace.ID != "" {
 			p.workspace = msg.workspace
@@ -112,50 +129,50 @@ func (m *model) gotPlainThreads(msg plainThreadsMsg) {
 	}
 }
 
-// keepPlainSelection keeps the cursor on the same thread while fn changes the
-// list.
-func (m *model) keepPlainSelection(fn func()) {
+// keepPlainSelection keeps the list's cursor on the same thread while fn
+// changes the list.
+func (m *model) keepPlainSelection(l plainList, fn func()) {
 	var id string
-	if t, ok := m.selectedPlain(); ok {
+	if t, ok := m.selectedPlain(l); ok {
 		id = t.ID
 	}
 	fn()
-	if i := slices.IndexFunc(m.plain.threads, func(t plainThread) bool { return t.ID == id }); i >= 0 {
-		m.cursors[tabPlain] = i
+	if i := slices.IndexFunc(m.plains[l].threads, func(t plainThread) bool { return t.ID == id }); i >= 0 {
+		m.cursors[plainLists[l]] = i
 	}
 }
 
-func (m *model) selectedPlain() (plainThread, bool) {
-	i := m.cursors[tabPlain]
-	if i < 0 || i >= len(m.plain.threads) {
+func (m *model) selectedPlain(l plainList) (plainThread, bool) {
+	i, threads := m.cursors[plainLists[l]], m.plains[l].threads
+	if i < 0 || i >= len(threads) {
 		return plainThread{}, false
 	}
-	return m.plain.threads[i], true
+	return threads[i], true
 }
 
-// plainThreadByID finds a listed thread. The open thread stays readable even
-// once it leaves the list, from the copy taken when it was opened.
-func (m *model) plainThreadByID(id string) (plainThread, bool) {
-	i := slices.IndexFunc(m.plain.threads, func(t plainThread) bool { return t.ID == id })
+// plainThreadByID finds a thread on the list.
+func (m *model) plainThreadByID(l plainList, id string) (plainThread, bool) {
+	threads := m.plains[l].threads
+	i := slices.IndexFunc(threads, func(t plainThread) bool { return t.ID == id })
 	if i < 0 {
 		return plainThread{}, false
 	}
-	return m.plain.threads[i], true
+	return threads[i], true
 }
 
 // openPlainDetail shows the selected thread's timeline, reading it from Plain
 // the first time.
-func (m *model) openPlainDetail() tea.Cmd {
-	t, ok := m.selectedPlain()
+func (m *model) openPlainDetail(l plainList) tea.Cmd {
+	t, ok := m.selectedPlain(l)
 	if !ok {
 		return nil
 	}
-	m.plain.detail = &plainDetail{id: t.ID}
-	return m.loadTimeline(t.ID, false)
+	m.plains[l].detail = &plainDetail{id: t.ID}
+	return m.loadTimeline(l, t.ID, false)
 }
 
-func (m *model) loadTimeline(id string, force bool) tea.Cmd {
-	p := &m.plain
+func (m *model) loadTimeline(l plainList, id string, force bool) tea.Cmd {
+	p := &m.plains[l]
 	if p.timelines == nil {
 		p.timelines = map[string]*plainTimeline{}
 	}
@@ -165,25 +182,26 @@ func (m *model) loadTimeline(id string, force bool) tea.Cmd {
 	p.timelines[id] = &plainTimeline{loading: true}
 	return func() tea.Msg {
 		msgs, err := fetchPlainTimeline(id)
-		return plainTimelineMsg{id: id, msgs: msgs, err: err}
+		return plainTimelineMsg{list: l, id: id, msgs: msgs, err: err}
 	}
 }
 
 func (m *model) gotPlainTimeline(msg plainTimelineMsg) {
-	if m.plain.timelines == nil {
-		m.plain.timelines = map[string]*plainTimeline{}
+	p := &m.plains[msg.list]
+	if p.timelines == nil {
+		p.timelines = map[string]*plainTimeline{}
 	}
-	m.plain.timelines[msg.id] = &plainTimeline{msgs: msg.msgs, err: msg.err}
+	p.timelines[msg.id] = &plainTimeline{msgs: msg.msgs, err: msg.err}
 }
 
-func (m *model) updatePlainDetail(msg tea.KeyMsg) tea.Cmd {
-	d := m.plain.detail
-	t, listed := m.plainThreadByID(d.id)
+func (m *model) updatePlainDetail(l plainList, msg tea.KeyMsg) tea.Cmd {
+	d := m.plains[l].detail
+	t, listed := m.plainThreadByID(l, d.id)
 	switch msg.String() {
 	case "ctrl+c":
 		return tea.Quit
 	case "esc", "q", "backspace":
-		m.plain.detail = nil
+		m.plains[l].detail = nil
 	case "j", "down":
 		d.top = min(d.top+1, d.maxTop)
 	case "k", "up":
@@ -193,31 +211,31 @@ func (m *model) updatePlainDetail(msg tea.KeyMsg) tea.Cmd {
 	case "G", "end":
 		d.top = d.maxTop
 	case "r":
-		return m.loadTimeline(d.id, true)
+		return m.loadTimeline(l, d.id, true)
 	case "o":
-		m.openPlainInBrowser(d.id)
+		m.openPlainInBrowser(l, d.id)
 	case "s":
 		if listed {
-			return m.sendPlain(t)
+			return m.sendPlain(l, t)
 		}
-		m.setError("That thread is no longer unassigned in Todo")
+		m.setError("That thread is no longer " + l.what() + " in Todo")
 	}
 	return nil
 }
 
-func (m *model) updatePlainList(msg tea.KeyMsg) (tea.Cmd, bool) {
-	t, ok := m.selectedPlain()
+func (m *model) updatePlainList(l plainList, msg tea.KeyMsg) (tea.Cmd, bool) {
+	t, ok := m.selectedPlain(l)
 	switch msg.String() {
 	case "enter", " ", "i":
-		return m.openPlainDetail(), true
+		return m.openPlainDetail(l), true
 	case "s":
 		if ok {
-			return m.sendPlain(t), true
+			return m.sendPlain(l, t), true
 		}
 		return nil, true
 	case "o":
 		if ok {
-			m.openPlainInBrowser(t.ID)
+			m.openPlainInBrowser(l, t.ID)
 		}
 		return nil, true
 	case "L":
@@ -226,14 +244,14 @@ func (m *model) updatePlainList(msg tea.KeyMsg) (tea.Cmd, bool) {
 	return nil, false
 }
 
-// signInPlain opens the browser to sign in to Plain, for when the tab is
-// signed out or shows the wrong workspace.
+// signInPlain opens the browser to sign in to Plain, for when the tabs are
+// signed out or show the wrong workspace. The Plain tabs share the sign-in.
 func (m *model) signInPlain() tea.Cmd {
-	if m.plain.signingIn {
+	if m.plainSigningIn {
 		return nil
 	}
-	m.plain.signingIn = true
-	m.note("Sign in to Plain in the browser, and pick the workspace this tab should show")
+	m.plainSigningIn = true
+	m.note("Sign in to Plain in the browser, and pick the workspace the Plain tabs should show")
 	return func() tea.Msg {
 		return plainLoginMsg{err: plainLoginFn(context.Background(), openBrowser)}
 	}
@@ -243,18 +261,20 @@ func (m *model) signInPlain() tea.Cmd {
 var plainLoginFn = plainLogin
 
 func (m *model) gotPlainLogin(msg plainLoginMsg) tea.Cmd {
-	m.plain.signingIn = false
+	m.plainSigningIn = false
 	if msg.err != nil {
 		m.setError(msg.err.Error())
 		return nil
 	}
 	m.note("Signed in to Plain")
-	m.plain.signedOut = false
+	for l := range m.plains {
+		m.plains[l].signedOut = false
+	}
 	return m.pollPlain(true)
 }
 
-func (m *model) openPlainInBrowser(id string) {
-	url := plainThreadURL(m.plain.workspace.ID, id)
+func (m *model) openPlainInBrowser(l plainList, id string) {
+	url := plainThreadURL(m.plains[l].workspace.ID, id)
 	if url == "" {
 		m.setError("Plain's workspace isn't known yet, so there's no link")
 		return
@@ -275,7 +295,7 @@ func (m *model) plainWorker(t plainThread) (Worker, bool) {
 // sendPlain hands the thread to a new Claude session in the
 // support-investigations folder, in a Rex tab of its own, and lists it on the
 // Workers tab. A thread that already has a session focuses it instead.
-func (m *model) sendPlain(t plainThread) tea.Cmd {
+func (m *model) sendPlain(l plainList, t plainThread) tea.Cmd {
 	name := plainWorkerName(t)
 	if w, ok := m.plainWorker(t); ok && !w.Done {
 		m.note(fmt.Sprintf("%s is already being investigated in the tab %s", cmp.Or(t.Ref, t.ID), name))
@@ -284,7 +304,7 @@ func (m *model) sendPlain(t plainThread) tea.Cmd {
 			return cmdErrMsg{what: "focusing " + name, err: focusPane(session, w.Block)}
 		}
 	}
-	if m.plain.sending[name] {
+	if m.plainSending[name] {
 		return nil
 	}
 	dir := investigationsDir()
@@ -292,12 +312,12 @@ func (m *model) sendPlain(t plainThread) tea.Cmd {
 		m.setError(fmt.Sprintf("No support-investigations folder at %s. Set REX_SIDEKICK_INVESTIGATIONS_DIR to its path.", dir))
 		return nil
 	}
-	if m.plain.sending == nil {
-		m.plain.sending = map[string]bool{}
+	if m.plainSending == nil {
+		m.plainSending = map[string]bool{}
 	}
-	m.plain.sending[name] = true
+	m.plainSending[name] = true
 	st, ref := m.st, cmp.Or(t.Ref, t.ID)
-	prompt := investigationPrompt(t, plainThreadURL(m.plain.workspace.ID, t.ID))
+	prompt := investigationPrompt(t, plainThreadURL(m.plains[l].workspace.ID, t.ID))
 	task := oneLine(ref + ": " + t.Title)
 	return func() tea.Msg {
 		window, block, err := launchInvestigation(st.Session, dir, name, prompt)
@@ -311,7 +331,7 @@ func (m *model) sendPlain(t plainThread) tea.Cmd {
 }
 
 func (m *model) gotPlainSent(msg plainSentMsg) {
-	delete(m.plain.sending, msg.name)
+	delete(m.plainSending, msg.name)
 	if msg.err != nil {
 		m.setError("sending " + msg.ref + " to support-investigations: " + msg.err.Error())
 		return
@@ -320,40 +340,41 @@ func (m *model) gotPlainSent(msg plainSentMsg) {
 	m.note(fmt.Sprintf("Started investigating %s in the Rex tab %s", msg.ref, msg.name))
 }
 
-// plainHints are the footer's keys for the Plain tab.
-func (m *model) plainHints() []string {
-	if m.plain.detail != nil {
+// plainHints are the footer's keys for a Plain tab.
+func (m *model) plainHints(l plainList) []string {
+	p := &m.plains[l]
+	if p.detail != nil {
 		return []string{"esc back", "s investigate", "o open in Plain", "r reload"}
 	}
-	if m.plain.signingIn {
+	if m.plainSigningIn {
 		return []string{"waiting for the browser…"}
 	}
-	if m.plain.signedOut {
+	if p.signedOut {
 		return []string{"L sign in"}
 	}
-	if _, ok := m.selectedPlain(); ok {
+	if _, ok := m.selectedPlain(l); ok {
 		return []string{"enter read", "s investigate", "o open in Plain", "r refresh", "L switch workspace"}
 	}
 	return []string{"r refresh", "L switch workspace"}
 }
 
-// plainEmpty is what the Plain tab says when it lists nothing.
-func (m *model) plainEmpty() string {
-	p := m.plain
+// plainEmpty is what a Plain tab says when it lists nothing.
+func (m *model) plainEmpty(l plainList) string {
+	p := m.plains[l]
 	switch {
-	case p.signingIn:
+	case m.plainSigningIn:
 		return "Waiting for you to sign in to Plain in the browser…"
 	case p.signedOut:
 		return "Not signed in to Plain. Press L to sign in through the Plain MCP in the browser, and pick the workspace to show (or run `rex-sidekick plain login`)."
 	case p.err != "" && !p.loaded:
 		return "Couldn't reach Plain: " + p.err + " (r retries)"
 	case !p.loaded:
-		return "Looking for unassigned threads in Plain…"
+		return "Looking for threads " + l.what() + " in Plain…"
 	}
 	if p.workspace.Name != "" {
-		return "No unassigned threads in Todo in " + p.workspace.Name + "."
+		return "No threads " + l.what() + " in Todo in " + p.workspace.Name + "."
 	}
-	return "No unassigned threads in Todo."
+	return "No threads " + l.what() + " in Todo."
 }
 
 var priorityNames = []string{"urgent", "high", "normal", "low"}
@@ -371,9 +392,9 @@ func priorityBadge(p int) string {
 	return sDim.Render(priorityNames[p])
 }
 
-// plainBlocks draws the Plain tab: one box of unassigned threads.
-func (m *model) plainBlocks(cur, w int) []string {
-	p := m.plain
+// plainBlocks draws a Plain tab: one box of the list's threads.
+func (m *model) plainBlocks(l plainList, cur, w int) []string {
+	p := m.plains[l]
 	inner := max(10, w-4)
 	blocks := make([]string, len(p.threads))
 	for i, t := range p.threads {
@@ -384,9 +405,9 @@ func (m *model) plainBlocks(cur, w int) []string {
 		}
 		block = boxSides(block, w)
 		if i == 0 {
-			title := fmt.Sprintf("Unassigned in Todo (%d)", p.total)
+			title := fmt.Sprintf("%s (%d)", l.title(), p.total)
 			if p.total > len(p.threads) {
-				title = fmt.Sprintf("Unassigned in Todo (%d of %d)", len(p.threads), p.total)
+				title = fmt.Sprintf("%s (%d of %d)", l.title(), len(p.threads), p.total)
 			}
 			if p.workspace.Name != "" {
 				// The workspace comes from the sign-in, so show which.
@@ -423,7 +444,7 @@ func (m *model) renderPlainThread(t plainThread, selected bool, w int) string {
 		head = append(head, sDim.Render(ago(t.CreatedAt)))
 	}
 	name := plainWorkerName(t)
-	if m.plain.sending[name] {
+	if m.plainSending[name] {
 		head = append(head, sQuestion.Render("starting…"))
 	} else if wk, ok := m.plainWorker(t); ok && !wk.Done {
 		head = append(head, sAdd.Render("investigating"))
@@ -466,10 +487,11 @@ func (m *model) renderPlainThread(t plainThread, selected bool, w int) string {
 
 // renderPlainDetail draws the open thread's timeline in h lines, oldest
 // message first.
-func (m *model) renderPlainDetail(h, w int) string {
-	d := m.plain.detail
+func (m *model) renderPlainDetail(l plainList, h, w int) string {
+	p := &m.plains[l]
+	d := p.detail
 	inner := max(10, w-2)
-	t, listed := m.plainThreadByID(d.id)
+	t, listed := m.plainThreadByID(l, d.id)
 	var lines []string
 	add := func(style lipgloss.Style, s string) {
 		for _, l := range wrapWords(s, inner) {
@@ -494,14 +516,14 @@ func (m *model) renderPlainDetail(h, w int) string {
 		}
 	} else {
 		add(sTopic, d.id)
-		add(sDim, "No longer unassigned in Todo.")
+		add(sDim, "No longer "+l.what()+" in Todo.")
 	}
-	if url := plainThreadURL(m.plain.workspace.ID, d.id); url != "" {
+	if url := plainThreadURL(p.workspace.ID, d.id); url != "" {
 		lines = append(lines, " "+link(url, sDim.Underline(true).Render(truncate("open in Plain", inner))))
 	}
 	lines = append(lines, "")
 
-	tl := m.plain.timelines[d.id]
+	tl := p.timelines[d.id]
 	switch {
 	case tl == nil || tl.loading:
 		add(sDim, "Reading the thread…")

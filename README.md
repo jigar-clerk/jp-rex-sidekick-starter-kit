@@ -101,11 +101,12 @@ preferences in `~/.claude/CLAUDE.md` or in your repos.
 
 ## Using the sidekick
 
-> **For now the sidekick shows only the Plain tab.** The Inbox, TODO, PRs and
-> Workers tabs are hidden, not removed. Their code still runs, and the CLI
-> (`ask`, `tell`, `todo`, `pr`, `worker`, `wait`) still works for agents. With
-> one tab there's no tab switching. To bring the others back, list them again
-> in `visibleTabs` in `cmd/rex-sidekick/ui.go`. The rest of this section
+> **For now the sidekick shows only the Plain and My Plain tabs.** The Inbox,
+> TODO, PRs and Workers tabs are hidden, not removed. Their code still runs,
+> and the CLI (`ask`, `tell`, `todo`, `pr`, `worker`, `wait`) still works for
+> agents. `h`/`l`, `tab` and `1`/`2` switch between the two Plain tabs. To
+> bring the others back, list them again in `visibleTabs` in
+> `cmd/rex-sidekick/ui.go`. The rest of this section
 > describes the sidekick with every tab shown.
 
 ```sh
@@ -321,6 +322,10 @@ whole timeline, oldest message first: emails, chats, Slack messages and
 internal notes. `j`/`k` scroll and `esc` goes back. Press `o` to open the
 thread in Plain.
 
+The **My Plain** tab works the same way, but lists the threads in Todo that
+are assigned to you, the user you signed in to Plain as. `r` refreshes both
+tabs, and they share one sign-in.
+
 Press `s` to hand the thread to
 [support-investigations](https://github.com/clerk/support-investigations). This opens a
 new Rex tab in that folder, named `plain-T-123` after the thread, and starts
@@ -333,7 +338,9 @@ again brings that session's tab to the front instead of starting another.
 The tab reads Plain through the [Plain MCP server](https://www.plain.com/docs/integrations/mcp-server)
 (`https://mcp.plain.com/mcp`), the same server Claude Code's `plain` MCP uses.
 It calls the MCP's own tools: `getMyWorkspace`, `getThreads` and
-`getThreadDetails`. The sidekick signs in on its own, as its own OAuth client,
+`getThreadDetails`, and `getMyUser` to find who "you" are for My Plain
+(`getThreads` filters on `isAssigned: false` for Plain, and on
+`assignedToUser` with your user ID for My Plain). The sidekick signs in on its own, as its own OAuth client,
 and doesn't borrow Claude Code's token. That token lasts about an hour and
 only Claude Code renews it. Refreshing it from here could also log Claude
 Code's `plain` MCP out.
@@ -346,7 +353,7 @@ rex-sidekick plain status   # prints the workspace the tab shows
 rex-sidekick plain logout
 ```
 
-On Plain's consent screen, pick the workspace the tab should show. The tab's
+On Plain's consent screen, pick the workspace the tabs should show. Each tab's
 box is titled with that workspace's name, and `L` signs in again to switch.
 The tokens are kept in the macOS Keychain, in an item named
 `rex-sidekick plain-mcp`, and refreshed as they expire. They're never written
