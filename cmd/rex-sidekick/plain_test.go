@@ -204,7 +204,7 @@ func TestFetchPlainThreads(t *testing.T) {
 				case "getMyWorkspace":
 					return `{"data":{"myWorkspace":{"id":"w_1","name":"Acme Support"}}}`, false
 				case "getThreads":
-					if s, _ := args["statuses"].([]any); len(s) != 1 || s[0] != "TODO" || args["isAssigned"] != false {
+					if s, _ := args["statuses"].([]any); len(s) != 1 || s[0] != "TODO" || args["isAssigned"] != false || args["assignedToUser"] != nil {
 						t.Errorf("getThreads should ask for unassigned Todo threads: %v", args)
 					}
 					if args["cursor"] == nil {
@@ -222,7 +222,7 @@ func TestFetchPlainThreads(t *testing.T) {
 			defer srv.Close()
 			signedIn(t, srv.URL, "", "tok-1", time.Now().Add(time.Hour))
 
-			ws, threads, total, err := fetchPlainThreads()
+			ws, threads, total, err := fetchPlainThreads(plainUnassigned)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -342,7 +342,7 @@ func TestPlainSignedOutByDefault(t *testing.T) {
 	old := plainAuthStore
 	plainAuthStore = &memAuthStore{}
 	t.Cleanup(func() { plainAuthStore = old })
-	if _, _, _, err := fetchPlainThreads(); !errors.Is(err, errPlainSignedOut) {
+	if _, _, _, err := fetchPlainThreads(plainMine); !errors.Is(err, errPlainSignedOut) {
 		t.Errorf("want errPlainSignedOut, got %v", err)
 	}
 }
@@ -459,7 +459,11 @@ func stubPlain(t *testing.T, threads []plainThread, msgs []plainMessage) *[]stri
 	t.Cleanup(func() {
 		fetchPlainThreads, fetchPlainTimeline, launchInvestigation, rexCmd = oldThreads, oldTL, oldLaunch, oldRex
 	})
-	fetchPlainThreads = func() (plainWorkspace, []plainThread, int, error) {
+	// The threads are unassigned; nothing is assigned to you.
+	fetchPlainThreads = func(l plainList) (plainWorkspace, []plainThread, int, error) {
+		if l == plainMine {
+			return plainWorkspace{ID: "w_1", Name: "Acme Support"}, nil, 0, nil
+		}
 		return plainWorkspace{ID: "w_1", Name: "Acme Support"}, threads, len(threads), nil
 	}
 	fetchPlainTimeline = func(id string) ([]plainMessage, error) { return msgs, nil }
@@ -557,7 +561,7 @@ func TestPlainTab(t *testing.T) {
 	}
 
 	special(tea.KeyEsc)
-	if m.plain.detail != nil {
+	if m.plains[plainUnassigned].detail != nil {
 		t.Fatal("esc should go back to the list")
 	}
 	if view := ansi.Strip(m.View()); !strings.Contains(view, "investigating") {
@@ -573,7 +577,7 @@ func TestPlainTabSignedOut(t *testing.T) {
 	}
 	stubPlain(t, nil, nil)
 	calls := 0
-	fetchPlainThreads = func() (plainWorkspace, []plainThread, int, error) {
+	fetchPlainThreads = func(plainList) (plainWorkspace, []plainThread, int, error) {
 		calls++
 		return plainWorkspace{}, nil, 0, errPlainSignedOut
 	}
@@ -595,19 +599,19 @@ func TestPlainTabSignedOut(t *testing.T) {
 	oldLogin := plainLoginFn
 	t.Cleanup(func() { plainLoginFn = oldLogin })
 	plainLoginFn = func(context.Context, func(string)) error { return nil }
-	fetchPlainThreads = func() (plainWorkspace, []plainThread, int, error) {
+	fetchPlainThreads = func(plainList) (plainWorkspace, []plainThread, int, error) {
 		calls++
 		return plainWorkspace{ID: "w_1", Name: "Acme"}, []plainThread{{ID: "th_1", Ref: "T-1", Title: "x"}}, 1, nil
 	}
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("L")})
-	if !m.plain.signingIn {
+	if !m.plainSigningIn {
 		t.Error("L should start signing in")
 	}
 	msg := cmd()
 	_, cmd = m.Update(msg)
 	runPlainCmd(m, cmd)
-	if calls != 2 || m.plain.signedOut || len(m.plain.threads) != 1 {
-		t.Errorf("after signing in the threads should load: calls=%d signedOut=%v threads=%v", calls, m.plain.signedOut, m.plain.threads)
+	if calls != 4 || m.plains[plainUnassigned].signedOut || len(m.plains[plainUnassigned].threads) != 1 {
+		t.Errorf("after signing in the threads should load: calls=%d signedOut=%v threads=%v", calls, m.plains[plainUnassigned].signedOut, m.plains[plainUnassigned].threads)
 	}
 }
 
@@ -663,14 +667,14 @@ func TestPlainFailedFetchBacksOff(t *testing.T) {
 	st, _ := OpenStore("session:test")
 	stubPlain(t, nil, nil)
 	calls := 0
-	fetchPlainThreads = func() (plainWorkspace, []plainThread, int, error) {
+	fetchPlainThreads = func(plainList) (plainWorkspace, []plainThread, int, error) {
 		calls++
 		return plainWorkspace{}, nil, 0, errors.New("plain: HTTP 502")
 	}
 	m := newModel(st, time.Minute)
 	m.width, m.height = 60, 30
 	runPlainCmd(m, m.pollPlain(false))
-	if calls != 1 {
+	if calls != 2 {
 		t.Fatalf("calls = %d", calls)
 	}
 	if m.pollPlain(false) != nil {
@@ -685,12 +689,12 @@ func TestPlainFailedFetchBacksOff(t *testing.T) {
 	}
 }
 
-// For now the sidekick shows only the Plain tab: it opens there even with
-// questions waiting, the tab keys go nowhere and aren't hinted, and the PR
-// timer stays out of the header.
-func TestOnlyPlainTabShows(t *testing.T) {
+// For now the sidekick shows only the two Plain tabs: it opens on Plain even
+// with questions waiting, the tab keys move between the two and nowhere else,
+// and the PR timer stays out of the header.
+func TestOnlyPlainTabsShow(t *testing.T) {
 	old := visibleTabs
-	visibleTabs = []int{tabPlain}
+	visibleTabs = []int{tabPlain, tabPlainMine}
 	t.Cleanup(func() { visibleTabs = old })
 	t.Setenv("REX_SIDEKICK_STATE_DIR", t.TempDir())
 	st, err := OpenStore("session:test")
@@ -710,34 +714,165 @@ func TestOnlyPlainTabShows(t *testing.T) {
 	if m.tab != tabPlain {
 		t.Fatalf("the sidekick should open on Plain, got tab %d", m.tab)
 	}
-	// Init started a fetch it hands back as a command, not run here.
-	m.plain.busy = false
+	// Init started fetches it hands back as commands, not run here.
+	m.plains[plainUnassigned].busy, m.plains[plainMine].busy = false, false
 	runPlainCmd(m, m.pollPlain(true))
 	view := ansi.Strip(m.View())
-	if !strings.Contains(view, "Plain (2)") {
-		t.Errorf("the Plain tab should show:\n%s", view)
+	if !strings.Contains(view, "Plain (2)") || !strings.Contains(view, "My Plain (0)") {
+		t.Errorf("both Plain tabs should show:\n%s", view)
 	}
 	for _, hidden := range []string{"Inbox", "TODO (", "PRs (", "Workers (", "next "} {
 		if strings.Contains(view, hidden) {
 			t.Errorf("%q should be hidden:\n%s", hidden, view)
 		}
 	}
-	for _, k := range []string{"l", "h", "1", "2", "4", "5"} {
-		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)})
-		if m.tab != tabPlain {
-			t.Fatalf("%s should stay on Plain, got tab %d", k, m.tab)
+	for _, step := range []struct {
+		key  string
+		want int
+	}{{"l", tabPlainMine}, {"l", tabPlain}, {"h", tabPlainMine}, {"1", tabPlain}, {"2", tabPlainMine},
+		{"4", tabPlainMine}, {"5", tabPlainMine}, {"tab", tabPlain}} {
+		k := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(step.key)}
+		if step.key == "tab" {
+			k = tea.KeyMsg{Type: tea.KeyTab}
 		}
-	}
-	m.Update(tea.KeyMsg{Type: tea.KeyTab})
-	if m.tab != tabPlain {
-		t.Fatalf("tab should stay on Plain, got tab %d", m.tab)
-	}
-	if m.switchesTabs("l") || m.switchesTabs("tab") {
-		t.Error("with one tab no key switches tabs")
+		m.Update(k)
+		if m.tab != step.want {
+			t.Fatalf("%s should go to tab %d, got %d", step.key, step.want, m.tab)
+		}
 	}
 	// j still moves down the list.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
-	if th, _ := m.selectedPlain(); th.ID != "th_2" {
+	if th, _ := m.selectedPlain(plainUnassigned); th.ID != "th_2" {
 		t.Errorf("j should select the next thread, got %+v", th)
+	}
+}
+
+// The My Plain tab asks for the Todo threads assigned to the signed-in user,
+// and never for anyone's.
+func TestFetchPlainThreadsMine(t *testing.T) {
+	for _, me := range []string{`{"id":"u_1","fullName":"Grace"}`, `{"id":""}`, `null`} {
+		t.Run(me, func(t *testing.T) {
+			listed := false
+			f := &fakeMCP{t: t, token: "tok-1"}
+			f.tool = func(name string, args map[string]any) (string, bool) {
+				switch name {
+				case "getMyWorkspace":
+					return `{"data":{"myWorkspace":{"id":"w_1","name":"Acme Support"}}}`, false
+				case "getMyUser":
+					return `{"data":{"myUser":` + me + `}}`, false
+				case "getThreads":
+					listed = true
+					u, _ := args["assignedToUser"].([]any)
+					if s, _ := args["statuses"].([]any); len(s) != 1 || s[0] != "TODO" || len(u) != 1 || u[0] != "u_1" {
+						t.Errorf("getThreads should ask for Todo threads assigned to u_1: %v", args)
+					}
+					if _, ok := args["isAssigned"]; ok {
+						t.Errorf("getThreads shouldn't also filter on isAssigned: %v", args)
+					}
+					return `{"data":{"threads":{"totalCount":1,"pageInfo":{"hasNextPage":false},"edges":[{"node":{"id":"th_9","ref":"T-9","title":"Mine","priority":2,"createdAt":{"iso8601":"2026-11-30T10:00:00Z"}}}]}}}`, false
+				}
+				t.Errorf("unexpected tool %s", name)
+				return "", true
+			}
+			srv := httptest.NewServer(f)
+			defer srv.Close()
+			signedIn(t, srv.URL, "", "tok-1", time.Now().Add(time.Hour))
+
+			ws, threads, total, err := fetchPlainThreads(plainMine)
+			if strings.Contains(me, "u_1") {
+				if err != nil || ws.ID != "w_1" || total != 1 || len(threads) != 1 || threads[0].Ref != "T-9" {
+					t.Fatalf("ws=%+v total=%d threads=%+v err=%v", ws, total, threads, err)
+				}
+				return
+			}
+			// Without a user to filter on, it would list everyone's threads.
+			if err == nil || listed {
+				t.Errorf("without a user it should fail before listing: err=%v listed=%v", err, listed)
+			}
+		})
+	}
+}
+
+// The two Plain tabs keep their own lists, cursors and open threads.
+func TestPlainMineTab(t *testing.T) {
+	t.Setenv("REX_SIDEKICK_STATE_DIR", t.TempDir())
+	dir := t.TempDir()
+	t.Setenv("REX_SIDEKICK_INVESTIGATIONS_DIR", dir)
+	st, err := OpenStore("session:test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	launched := stubPlain(t, nil, []plainMessage{{Who: "Ada", Customer: true, Kind: "chat", Text: "Still broken"}})
+	lists := map[plainList][]plainThread{
+		plainUnassigned: {{ID: "th_1", Ref: "T-1", Title: "Nobody's"}, {ID: "th_2", Ref: "T-2", Title: "Also nobody's"}},
+		plainMine:       {{ID: "th_9", Ref: "T-9", Title: "Webhooks retry forever", Customer: "Ada"}},
+	}
+	var asked []plainList
+	fetchPlainThreads = func(l plainList) (plainWorkspace, []plainThread, int, error) {
+		asked = append(asked, l)
+		return plainWorkspace{ID: "w_1", Name: "Acme Support"}, lists[l], len(lists[l]), nil
+	}
+	m := newModel(st, time.Minute)
+	m.width, m.height = 60, 40
+	key := func(s string) tea.Cmd {
+		_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)})
+		return cmd
+	}
+	runPlainCmd(m, m.pollPlain(false))
+	if len(asked) != 2 {
+		t.Fatalf("both lists should be fetched, got %v", asked)
+	}
+	m.tab = tabPlain
+	key("j")
+	m.tab = tabPlainMine
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"Plain (2)", "My Plain (1)", "Acme Support · Assigned to you in Todo (1)", "T-9", "Webhooks retry forever"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("the My Plain tab is missing %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "Nobody's") {
+		t.Errorf("the My Plain tab shouldn't list unassigned threads:\n%s", view)
+	}
+
+	// enter reads the thread on this tab only.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	runPlainCmd(m, cmd)
+	if d := m.plains[plainMine].detail; d == nil || d.id != "th_9" || m.plains[plainUnassigned].detail != nil {
+		t.Fatalf("enter should open T-9 on My Plain only: mine=%+v unassigned=%+v", d, m.plains[plainUnassigned].detail)
+	}
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "Still broken") {
+		t.Errorf("the thread should show its timeline:\n%s", view)
+	}
+
+	// s hands it to support-investigations like the Plain tab does.
+	runPlainCmd(m, key("s"))
+	if len(*launched) != 1 || !strings.Contains((*launched)[0], "|plain-T-9|") {
+		t.Fatalf("want T-9 launched, got %v", *launched)
+	}
+
+	// A refresh of one list leaves the other alone, cursor included.
+	lists[plainMine] = nil
+	m.gotPlainThreads(plainThreadsMsg{list: plainMine, workspace: plainWorkspace{ID: "w_1"}})
+	if len(m.plains[plainUnassigned].threads) != 2 || m.cursors[tabPlain] != 1 {
+		t.Errorf("unassigned list changed: %+v cursor %d", m.plains[plainUnassigned].threads, m.cursors[tabPlain])
+	}
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "No longer assigned to you in Todo.") {
+		t.Errorf("the open thread should say it left the list:\n%s", view)
+	}
+	key("s")
+	if !strings.Contains(m.errMsg, "no longer assigned to you") {
+		t.Errorf("s on a thread that left the list should say so, got %q", m.errMsg)
+	}
+
+	// r refreshes both.
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	asked = nil
+	runPlainCmd(m, key("r"))
+	if len(asked) != 2 {
+		t.Errorf("r should refresh both lists, got %v", asked)
+	}
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "No threads assigned to you in Todo in Acme Support.") {
+		t.Errorf("an empty My Plain tab should say so:\n%s", view)
 	}
 }

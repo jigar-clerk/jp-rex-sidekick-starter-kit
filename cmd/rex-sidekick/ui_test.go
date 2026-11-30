@@ -308,8 +308,9 @@ func TestOthersBoxHidesWhenEmpty(t *testing.T) {
 	if view := m.View(); m.tab != tabPRs || strings.Contains(view, "Others") {
 		t.Errorf("removing the last PR should hide the Others box (tab %d):\n%s", m.tab, view)
 	}
-	// l goes on to Workers and Plain and then wraps to the Inbox, and h
-	// wraps back.
+	// l goes on to Workers and the Plain tabs and then wraps to the
+	// Inbox, and h wraps back.
+	key("l")
 	key("l")
 	key("l")
 	key("l")
@@ -317,14 +318,14 @@ func TestOthersBoxHidesWhenEmpty(t *testing.T) {
 		t.Errorf("l should wrap to the Inbox, got tab %d", m.tab)
 	}
 	key("h")
-	if m.tab != tabPlain {
-		t.Errorf("h should wrap back to Plain, got tab %d", m.tab)
+	if m.tab != tabPlainMine {
+		t.Errorf("h should wrap back to My Plain, got tab %d", m.tab)
 	}
 	key("2")
 	if m.tab != tabTodo {
 		t.Errorf("2 should open the TODO tab, got tab %d", m.tab)
 	}
-	key("6")
+	key("7")
 	if m.tab != tabTodo {
 		t.Errorf("a number past the tabs should do nothing, got tab %d", m.tab)
 	}
